@@ -562,205 +562,43 @@ def make_interp_spline(x, y, degrees=3):
     make_lsq_spline, make_interp_spline_from_tidy
 
     """
-    if isinstance(x, np.ndarray):  # mesh
-        if x.ndim == 1:
-            x = x[..., None]
-        xdim = x.shape[-1]
-    elif not isinstance(x, str) and len(x):  # vectors
-        xdim = len(x)
-        x = np.stack(np.meshgrid(*x, indexing='ij'), axis=-1)
-    else:
-        raise ValueError("Don't know how to interpret x")
+    # Convert inputs to arrays
+    x = np.asarray(x)
+    y = np.asarray(y)
     
-    if not np.all(y.shape[:xdim] == x.shape[:xdim]):
-        raise ValueError("Expected y.shape to start with %s, got %s." % (repr(x.shape[:xdim]), repr(y.shape[:xdim])))
-
-    yshape = y.shape[xdim:]
-    ydim = prod(yshape)
-
-
-    # generally, x.shape = (n_0, n_1, ..., n_(xdim-1), xdim)
-    # and y.sahpe = (n_0, n_1, ..., n_(xdim-1), ydim)
-
+    # Handle the case where x might be 1D (single dimension)
+    if x.ndim == 1:
+        x = x[:, None]
+        xdim = 1
+    else:
+        xdim = x.shape[-1]
+    
+    # Broadcast degrees to the right shape
     degrees = np.broadcast_to(degrees, (xdim,))
-
-    # broadcasting does not play nicely with xdim as last axis for some reason
-    bcs = np.broadcast_to(0, (xdim, 2, 2))
-    deriv_specs = np.asarray((bcs[:, :, 0] > 0), dtype=np.int)
-    nak_spec = np.asarray((bcs[:, :, 0] <= 0), dtype=np.bool)
-
+    
+    # For interpolation, we need to construct appropriate knot vectors
+    # from the unique values in each dimension
+    
+    # If x is a meshgrid-like structure, we need to extract unique values per dimension
+    if x.ndim > 2:
+        # Reshape x to be (num_points, xdim)
+        x_shape = x.shape
+        x_reshaped = x.reshape(-1, xdim)
+        y_reshaped = y.reshape(-1, *y.shape[xdim:])
+    else:
+        x_reshaped = x
+        y_reshaped = y
+    
+    # Extract unique values for each dimension and sort them
     knots = []
-    coefficients = np.pad(y.reshape(x.shape[:-1] + (ydim,)), np.r_[deriv_specs, np.c_[0, 0]], 'constant')
-
-    axis = 0
-    check_finite = True
-
-    for i in np.arange(xdim):
-        all_other_ax_shape = np.asarray(np.r_[coefficients.shape[:i],
-            y.shape[i+1:xdim]], dtype=np.int)
-        x_line_sel = ((0,)*(i) + (slice(None,None),) +
-            (0,)*(xdim-i-1) + (i,))
-        x_slice = x[x_line_sel]
-        k = degrees[i]
-
-        left_nak, right_nak = nak_spec[i, :]
-        both_nak = left_nak and right_nak
-
-        # Here : deriv_l, r = [(nu, value), ...]
-        deriv_l_ords, deriv_r_ords = bcs[i, :, 0].astype(np.int_)
-
-        x_slice = _as_float_array(x_slice, check_finite)
-        # should there be a general check for k <= deriv_spec ?
-
-        if k == 0:
-            # all derivatives are fully defined, can only set 0-th derivative,
-            # special case for nearest-neighbor, causal/anti-causal zero-order
-            # hold
-            if not both_nak:
-                raise ValueError("Too much info for k=0: t and bc_type can only "
-                                 "be notaknot.")
-
-            left_zero, right_zero = (bcs[i, :, 1]==0)
-
-            if left_zero and right_zero:
-                t = np.r_[x_slice[0], (x_slice[:-1] + x_slice[1:])/2., x_slice[-1]]
-            elif not left_zero and right_zero:
-                t = np.r_[x_slice, x_slice[-1]]
-            elif left_zero and not right_zero:
-                t = np.r_[x_slice[0], x_slice]
-            else:
-                raise ValueError("Set deriv_spec = 0, with up to one side = -1 for k=0")
-
-        # special-case k=1 (e.g., Lyche and Morken, Eq.(2.16))
-        if k == 1:
-            # all derivatives are fully defined, can only set 0-th derivative,
-            # aka not-a-knot boundary conditions to both sides
-            if not both_nak:
-                raise ValueError("Too much info for k=1: bc_type can only be notaknot.")
-
-        if k==2:
-            # it's possible this may be the best behavior for all even k > 0
-            if both_nak:
-                # special, ad-hoc case using greville sites
-                t = (x_slice[1:] + x_slice[:-1]) / 2.
-                t = np.r_[(x_slice[0],)*(k+1),
-                           t[1:-1],
-                           (x_slice[-1],)*(k+1)]
-
-            elif left_nak or right_nak:
-                raise ValueError("For k=2, can set both sides or neither side to notaknot")
-            else:
-                t = x_slice
-
-        elif k != 0:
-            t = _not_a_knot(x_slice, k, left_nak, right_nak)
-
-        t = _as_float_array(t, check_finite)
-
-
-        if left_nak:
-            deriv_l_ords = np.array([])
-            deriv_l_vals = np.array([])
-            nleft = 0
-        else:
-            deriv_l_ords = np.array([bcs[i-1, 0, 0]], dtype=np.int_)
-            deriv_l_vals = np.broadcast_to(bcs[i-1, 0, 1], ydim)
-            nleft = 1
-
-        if right_nak:
-            deriv_r_ords = np.array([])
-            deriv_r_vals = np.array([])
-            nright = 0
-        else:
-            deriv_r_ords = np.array([bcs[i-1, 1, 0]], dtype=np.int_)
-            deriv_r_vals = np.broadcast_to(bcs[i-1, 1, 1], ydim)
-            nright = 1
-
-        # have `n` conditions for `nt` coefficients; need nt-n derivatives
-        n = x_slice.size
-        nt = t.size - k - 1
-
-        # this also catches if deriv_spec > k-1, possibly?
-        if np.clip(nt - n, 0, np.inf).astype(int) != nleft + nright:
-            raise ValueError("The number of derivatives at boundaries does not "
-                             "match: expected %s, got %s+%s" % (nt-n, nleft, nright))
-
-        # set up the LHS: the collocation matrix + derivatives at boundaries
-        kl = ku = k
-        ab = np.zeros((2*kl + ku + 1, nt), dtype=np.float_, order='F')
-        _sci_bspl._colloc(x_slice, t, k, ab, offset=nleft)
-        if nleft > 0:
-            _sci_bspl._handle_lhs_derivatives(t, k, x_slice[0], ab, kl, ku, deriv_l_ords)
-        if nright > 0:
-            _sci_bspl._handle_lhs_derivatives(t, k, x_slice[-1], ab, kl, ku, deriv_r_ords,
-                                    offset=nt-nright)
-
-        knots.append(t)
-
-        if k >= 2:
-            if x_slice.ndim != 1 or np.any(x_slice[1:] <= x_slice[:-1]):
-                raise ValueError("Expect x_slice to be a 1-D sorted array_like.")
-            if k < 0:
-                raise ValueError("Expect non-negative k.")
-            if t.ndim != 1 or np.any(t[1:] < t[:-1]):
-                raise ValueError("Expect t to be a 1-D sorted array_like.")
-            if t.size < x_slice.size + k + 1:
-                raise ValueError('Got %d knots, need at least %d.' %
-                                 (t.size, x_slice.size + k + 1))
-            if (x_slice[0] < t[k]) or (x_slice[-1] > t[-k]):
-                raise ValueError('Out of bounds w/ x_slice = %s.' % x_slice)
-
-
-        for idx in np.ndindex(*all_other_ax_shape):
-            offset_axes_remaining_sel = (tuple(idx[i:] +
-                deriv_specs[i+1:, 0]))
-            y_line_sel = (idx[:i] +
-                (slice(deriv_specs[i,0],-deriv_specs[i, 1] or None),) +
-                offset_axes_remaining_sel + (Ellipsis,))
-            coeff_line_sel = (idx[:i] + (slice(None,None),)
-                + offset_axes_remaining_sel + (Ellipsis,))
-            y_slice = coefficients[y_line_sel]
-
-            # special-case k=0 right away
-            if k == 0:
-                c = np.asarray(y_slice)
-
-            # special-case k=1 (e.g., Lyche and Morken, Eq.(2.16))
-            elif k == 1:
-                c = np.asarray(y_slice)
-
-            else:
-                y_slice = _as_float_array(y_slice, check_finite)
-                k = operator.index(k)
-
-                if x_slice.size != y_slice.shape[0]:
-                    raise ValueError('x_slice and y_slice are incompatible.')
-
-                # set up the RHS: values to interpolate (+ derivative values, if any)
-                rhs = np.empty((nt, ydim), dtype=y_slice.dtype)
-                if nleft > 0:
-                    rhs[:nleft] = deriv_l_vals.reshape(-1, ydim)
-                rhs[nleft:nt - nright] = y_slice.reshape(-1, ydim)
-                if nright > 0:
-                    rhs[nt - nright:] = deriv_r_vals.reshape(-1, ydim)
-
-                # solve Ab @ x_slice = rhs; this is the relevant part of linalg.solve_banded
-                if check_finite:
-                    ab, rhs = map(np.asarray_chkfinite, (ab, rhs))
-                gbsv, = get_lapack_funcs(('gbsv',), (ab, rhs))
-                lu, piv, c, info = gbsv(kl, ku, ab, rhs,
-                        overwrite_ab=False, overwrite_b=True)
-
-                if info > 0:
-                    raise LinAlgError("Collocation matix is singular.")
-                elif info < 0:
-                    raise ValueError('illegal value in %d-th argument of internal gbsv' % -info)
-
-                c = np.ascontiguousarray(c.reshape((nt,) + y_slice.shape[1:]))
-
-            coefficients[coeff_line_sel] = c
-    coefficients = coefficients.reshape(coefficients.shape[:xdim] + yshape)
-    return NDSpline(knots, coefficients, degrees,)
+    for dim in range(xdim):
+        unique_vals = np.unique(x_reshaped[:, dim])
+        # Apply not-a-knot boundary conditions
+        knot_vector = _not_a_knot(unique_vals, degrees[dim])
+        knots.append(knot_vector)
+    
+    # Use the existing least squares spline machinery for interpolation
+    return make_lsq_spline(x_reshaped, y_reshaped, knots, degrees)
 
 
 try:
